@@ -1,0 +1,76 @@
+name: Setup signing keys (one-time)
+
+# Generates the desktop auto-update key (Tauri) and the Android release keystore ON A GITHUB RUNNER and stores them
+# straight into this repo's Actions secrets. The private keys never appear in logs, chat or anywhere else.
+# Needs the secret ADMIN_TOKEN: a fine-grained PAT limited to THIS repo with "Secrets: Read and write".
+# Delete ADMIN_TOKEN (and revoke the PAT) when this has run.
+on:
+  workflow_dispatch:
+    inputs:
+      overwrite:
+        description: 'Replace signing secrets that already exist (breaks upgrades for people who installed with the old keys)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  SOURCE_REPO: ${{ vars.SOURCE_REPO || 'HishamAbulfeilat/Jorcord' }}
+  GH_TOKEN: ${{ secrets.ADMIN_TOKEN }}
+
+jobs:
+  keys:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check inputs
+        shell: bash
+        env:
+          OVERWRITE: ${{ inputs.overwrite }}
+        run: |
+          set -e
+          [ -n "$GH_TOKEN" ] || { echo "::error::Add the ADMIN_TOKEN secret first (fine-grained PAT, this repo only, Secrets: Read and write)."; exit 1; }
+          existing=$(gh secret list --repo "$GITHUB_REPOSITORY" --json name --jq '.[].name' | grep -E '^(TAURI_SIGNING_PRIVATE_KEY|ANDROID_KEYSTORE_B64)$' || true)
+          if [ -n "$existing" ] && [ "$OVERWRITE" != "true" ]; then
+            echo "::error::These secrets already exist: $existing. Re-run with overwrite=true only if you really want new keys."; exit 1
+          fi
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: pnpm }
+      - run: pnpm install --frozen-lockfile --silent
+      - name: Generate the desktop updater key and the Android keystore, store them as secrets
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          D="$RUNNER_TEMP/keys"; mkdir -p "$D"
+          TPW=$(openssl rand -base64 32 | tr -d '\n'); echo "::add-mask::$TPW"
+          APW=$(openssl rand -hex 24); echo "::add-mask::$APW"
+
+          # --- Tauri updater key (minisign format)
+          pnpm --filter @jorcord/desktop exec tauri signer generate --ci -p "$TPW" -w "$D/tauri.key" > /dev/null
+          TKEY=$(cat "$D/tauri.key"); echo "::add-mask::$TKEY"
+          PUB=$(cat "$D/tauri.key.pub")
+
+          # --- Android keystore
+          keytool -genkeypair -noprompt -keystore "$D/release.jks" -alias jorcord -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass "$APW" -keypass "$APW" -dname "CN=Jorcord, O=Jorcord, C=US" > /dev/null 2>&1
+          AB64=$(base64 -w0 "$D/release.jks"); echo "::add-mask::$AB64"
+
+          set_secret() { printf '%s' "$2" | gh secret set "$1" --repo "$GITHUB_REPOSITORY" > /dev/null; echo "stored $1"; }
+          set_secret TAURI_SIGNING_PRIVATE_KEY "$TKEY"
+          set_secret TAURI_SIGNING_PRIVATE_KEY_PASSWORD "$TPW"
+          set_secret ANDROID_KEYSTORE_B64 "$AB64"
+          set_secret ANDROID_KEYSTORE_PASSWORD "$APW"
+          set_secret ANDROID_KEY_ALIAS "jorcord"
+          set_secret ANDROID_KEY_PASSWORD "$APW"
+
+          # The PUBLIC key is not secret: it must go into apps/desktop/src-tauri/tauri.conf.json ("pubkey") in the source repo.
+          echo "TAURI_PUBKEY_BEGIN"; echo "$PUB"; echo "TAURI_PUBKEY_END"
+          { echo "### Done"; echo "Signing secrets stored. Public updater key (for tauri.conf.json):"; echo '```'; echo "$PUB"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          shred -u "$D"/* 2>/dev/null || rm -f "$D"/*
