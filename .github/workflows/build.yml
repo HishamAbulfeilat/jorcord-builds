@@ -129,6 +129,8 @@ jobs:
           TARGET=$(gh api "repos/$RELEASES_REPO" --jq .default_branch)
           # Reuse a release someone already created for this tag on the website (draft or published) instead of failing on a duplicate;
           # its assets are uploaded into it and its own notes are kept (ours only fill an empty body).
+          # A leftover DRAFT for this tag (from a cancelled or failed run) may hold stale assets and old notes: start from a clean slate.
+          for old in $(gh api "repos/$RELEASES_REPO/releases?per_page=100" --jq ".[] | select(.draft and .tag_name==\"$TAG\") | .id"); do gh api -X DELETE "repos/$RELEASES_REPO/releases/$old"; done
           EXISTING=$(gh api "repos/$RELEASES_REPO/releases?per_page=100" --jq ".[] | select(.tag_name==\"$TAG\") | .id" | head -1)
           if [ -n "$EXISTING" ]; then
             ID=$EXISTING
