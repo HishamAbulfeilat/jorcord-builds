@@ -11,7 +11,6 @@ repo's Releases page, together with `SHA256SUMS.txt`:
 sha256sum -c SHA256SUMS.txt --ignore-missing
 ```
 
-The Docker image for self-hosting is published as `ghcr.io/hishamabulfeilat/jorcord-server`.
 
 ## For the maintainer
 
