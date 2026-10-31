@@ -1,0 +1,543 @@
+name: Build release
+# Builds Jorcord in this PUBLIC repo (unlimited free Actions minutes) from the PRIVATE source repo and publishes the installers here.
+# This repo holds NO source code: every job checks the source out at runtime with the read-only SOURCE_TOKEN secret and never persists it.
+# Run it: Actions > Build release > Run workflow > version (e.g. 1.7.1). Setup: docs/PUBLIC_BUILDS_SETUP.md in the source repo (and README.md here).
+# Logs of a public repo are public: no step prints source files or secrets (compiler errors may still quote code lines, see README.md).
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to build, e.g. 1.7.1 (source tag v<version>)'
+        required: true
+        type: string
+      ref:
+        description: 'Optional: build this source branch/tag/sha instead of v<version> (package versions must still equal <version>)'
+        required: false
+        type: string
+      publish:
+        description: 'Publish the release (off = dry run: builds everything, then deletes the throw-away draft)'
+        type: boolean
+        default: true
+  repository_dispatch:
+    types: [release]   # client_payload: { "version": "1.7.1", "ref": "optional" }
+concurrency:
+  group: build-${{ inputs.version || github.event.client_payload.version }}
+  cancel-in-progress: false
+permissions:
+  contents: write
+env:
+  # The private source repo (Actions variable SOURCE_REPO overrides it) and the release repo (this one).
+  SOURCE_REPO: ${{ vars.SOURCE_REPO || 'HishamAbulfeilat/Jorcord' }}
+  RELEASES_REPO: ${{ github.repository }}
+  GH_TOKEN: ${{ github.token }}
+defaults:
+  run:
+    shell: bash   # explicit bash; no step enables shell tracing (xtrace would echo secrets and paths into the public log)
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.in.outputs.version }}
+      is_release: ${{ steps.in.outputs.is_release }}
+      sha: ${{ steps.pin.outputs.sha }}
+    steps:
+      - id: in
+        env:
+          VERSION_IN: ${{ inputs.version || github.event.client_payload.version }}
+          REF_IN: ${{ inputs.ref || github.event.client_payload.ref }}
+          PUBLISH_IN: ${{ github.event_name == 'repository_dispatch' && 'true' || inputs.publish }}
+          SOURCE_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+        run: |
+          set -e
+          if [ -z "$SOURCE_TOKEN" ]; then
+            echo "::error::The SOURCE_TOKEN secret is empty. Create a fine-grained PAT (Contents: Read-only on $SOURCE_REPO) and add it as the SOURCE_TOKEN Actions secret of this repo (docs/PUBLIC_BUILDS_SETUP.md)."
+            exit 1
+          fi
+          V="${VERSION_IN#v}"
+          if ! printf '%s' "$V" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'; then
+            echo "::error::Invalid version '$VERSION_IN'. Use something like 1.7.1"
+            exit 1
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "ref=${REF_IN:-v$V}" >> "$GITHUB_OUTPUT"
+          if [ "$PUBLISH_IN" = false ]; then echo "is_release=false" >> "$GITHUB_OUTPUT"; else echo "is_release=true" >> "$GITHUB_OUTPUT"; fi
+      - id: co
+        uses: actions/checkout@v4
+        continue-on-error: true
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ steps.in.outputs.ref }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          persist-credentials: false
+      - if: steps.co.outcome != 'success'
+        env:
+          REF: ${{ steps.in.outputs.ref }}
+        run: |
+          echo "::error::Could not check out ${SOURCE_REPO} at '${REF}'. Check that the ref/tag exists and that SOURCE_TOKEN is valid, not expired and has Contents: Read-only on ${SOURCE_REPO}."
+          exit 1
+      - id: pin
+        env:
+          V: ${{ steps.in.outputs.version }}
+        run: |
+          set -e
+          PKG=$(node -p "require('./package.json').version")
+          [ "$PKG" = "$V" ] || { echo "::error::root package.json version is $PKG but $V was requested. Bump the versions in the source repo and tag v$V first."; exit 1; }
+          for f in apps/web apps/server apps/desktop apps/mobile; do
+            [ "$(node -p "require('./$f/package.json').version")" = "$V" ] || { echo "::error::$f/package.json version differs from $V"; exit 1; }
+          done
+          [ "$(node -p "require('./apps/desktop/src-tauri/tauri.conf.json').version")" = "$V" ] || { echo "::error::tauri.conf.json version differs from $V"; exit 1; }
+          # every other job builds exactly this commit, even if the tag moves meanwhile
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  draft:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    outputs:
+      release_id: ${{ steps.d.outputs.release_id }}
+      tag: ${{ steps.d.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.prepare.outputs.sha }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          persist-credentials: false
+          sparse-checkout: .github
+      - id: d
+        run: |
+          set -e
+          # drop leftovers of failed dry runs
+          for old in $(gh api "repos/$RELEASES_REPO/releases?per_page=100" --jq '.[] | select(.draft and (.tag_name|startswith("dryrun-"))) | .id'); do gh api -X DELETE "repos/$RELEASES_REPO/releases/$old"; done
+          V=${{ needs.prepare.outputs.version }}
+          if [ "${{ needs.prepare.outputs.is_release }}" = true ]; then TAG="v$V"; else TAG="dryrun-${{ github.run_id }}"; fi
+          sed "s/VERSION/$V/g" .github/release-notes.md > notes.md
+          # The tag is created in THIS repo when the draft is published, on its default branch (which needs >= 1 commit, the README).
+          # The source commit does not exist here, so no auto-generated notes (they would be empty).
+          TARGET=$(gh api "repos/$RELEASES_REPO" --jq .default_branch)
+          # Reuse a release someone already created for this tag on the website (draft or published) instead of failing on a duplicate;
+          # its assets are uploaded into it and its own notes are kept (ours only fill an empty body).
+          EXISTING=$(gh api "repos/$RELEASES_REPO/releases?per_page=100" --jq ".[] | select(.tag_name==\"$TAG\") | .id" | head -1)
+          if [ -n "$EXISTING" ]; then
+            ID=$EXISTING
+            if [ -z "$(gh api "repos/$RELEASES_REPO/releases/$ID" --jq '.body // empty')" ]; then
+              gh api --method PATCH "repos/$RELEASES_REPO/releases/$ID" -f body="$(cat notes.md)" > /dev/null
+            fi
+            echo "Reusing existing release $ID for $TAG"
+          else
+            ID=$(gh api --method POST "repos/$RELEASES_REPO/releases" \
+              -f tag_name="$TAG" -f target_commitish="$TARGET" -f name="Jorcord v$V" -F draft=true -F prerelease=false \
+              -F generate_release_notes=false -f body="$(cat notes.md)" --jq .id)
+          fi
+          echo "release_id=$ID" >> "$GITHUB_OUTPUT"; echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+  # ---------------------------------------------------------------- web
+  web:
+    needs: [prepare, draft]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.prepare.outputs.sha }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: pnpm }
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @jorcord/shared build --if-present
+      - name: Build for any static host (served from the domain root)
+        env:
+          VITE_STATIC_HOST: '1'
+        run: |
+          pnpm --filter @jorcord/web build
+          cp apps/web/dist/index.html apps/web/dist/404.html   # SPA fallback for deep links
+          mkdir -p out
+          (cd apps/web/dist && zip -qr "$GITHUB_WORKSPACE/out/jorcord-web-v${{ needs.prepare.outputs.version }}.zip" .)
+      - run: .github/scripts/upload-assets.sh ${{ needs.draft.outputs.release_id }} out/*
+
+  # ---------------------------------------------------------------- server + livekit bundles
+  server-bundle:
+    needs: [prepare, draft]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.prepare.outputs.sha }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: pnpm }
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @jorcord/shared build --if-present
+      - name: Build the web app for the server's own origin
+        run: VITE_BASE=/ pnpm --filter @jorcord/web build
+      - name: Assemble server tarball
+        run: |
+          set -e
+          V=${{ needs.prepare.outputs.version }}
+          D=bundle/jorcord-server
+          pnpm --filter @jorcord/server deploy --prod --legacy "$D"
+          cp -r apps/web/dist "$D/web"
+          cp .env.docker.example "$D/.env.example"
+          # compose file for the bundle: pull the published image instead of building from source
+          grep -v 'build: { context' docker-compose.yml | sed "s|:\${JORCORD_VERSION:-latest}|:\${JORCORD_VERSION:-$V}|" > "$D/docker-compose.yml"
+          cp scripts/init-env.sh "$D/init-env.sh"
+          cat > "$D/run.sh" <<'EOT'
+          #!/bin/sh
+          # Runs the Jorcord server directly with Node 22+. Reads ./.env if present. Data lives in ./data unless DATA_DIR is set.
+          cd "$(dirname "$0")"
+          [ -f .env ] && { set -a; . ./.env; set +a; }
+          export NODE_ENV="${NODE_ENV:-production}" DATA_DIR="${DATA_DIR:-$PWD/data}" WEB_DIST="${WEB_DIST:-$PWD/web}"
+          exec node_modules/.bin/tsx src/index.ts
+          EOT
+          sed -i 's/^          //' "$D/run.sh"
+          chmod +x "$D/run.sh" "$D/init-env.sh"
+          cat > "$D/README.txt" <<EOT
+          Jorcord server v$V
+          Node 22+ and Linux x64 (the bundled node_modules contain native modules for linux-x64/glibc).
+          On other platforms or CPUs use the Docker image: docker pull ghcr.io/hishamabulfeilat/jorcord-server:$V (or use jorcord-selfhost-v$V.zip)
+
+          Quick start (embedded database, no other services needed):
+            JWT_SECRET=\$(openssl rand -base64 48) ./run.sh        # listens on :3000
+          Full stack (Postgres, Redis, LiveKit, MinIO):
+            ./init-env.sh && docker compose up -d
+          Then open http://localhost:3000 : the server serves the bundled web app from ./web (WEB_DIST). No server address or CORS setup needed.
+          Desktop/mobile apps: enter http://localhost:3000 as the server address.
+          Migrations (migrations/) run automatically on boot.
+          EOT
+          sed -i 's/^          //' "$D/README.txt"
+          mkdir -p out
+          tar -C bundle -czf "out/jorcord-server-v$V.tar.gz" jorcord-server
+          # LiveKit config bundle (no binary)
+          mkdir -p lk/jorcord-livekit-config
+          (cd infra/livekit && cp -r README.md docker-compose.yml livekit.yaml ../../lk/jorcord-livekit-config/)
+          tar -C lk -czf "out/jorcord-livekit-config-v$V.tar.gz" jorcord-livekit-config
+          # Self-host bundle: everything needed to run the full stack from the published image, no source tree
+          S=bundle/jorcord-selfhost; mkdir -p "$S"
+          grep -v 'build: { context' docker-compose.yml | sed "s|:\${JORCORD_VERSION:-latest}|:\${JORCORD_VERSION:-$V}|" > "$S/docker-compose.yml"
+          cp docker-compose.prod.yml "$S/docker-compose.prod.yml"
+          cp .env.docker.example "$S/.env.example"
+          cp scripts/init-env.sh scripts/init-env.ps1 "$S/"
+          sed "s/VERSION/$V/g" .github/selfhost/SELFHOST.md > "$S/SELFHOST.md"
+          chmod +x "$S/init-env.sh"
+          grep -q 'build:' "$S/docker-compose.yml" && { echo "::error::selfhost compose still builds from source"; exit 1; }
+          (cd bundle && zip -qr "$GITHUB_WORKSPACE/out/jorcord-selfhost-v$V.zip" jorcord-selfhost)
+          ls -la out
+      - run: .github/scripts/upload-assets.sh ${{ needs.draft.outputs.release_id }} out/*
+
+  docker:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.prepare.outputs.sha }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - if: needs.prepare.outputs.is_release == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/jorcord-server
+          tags: |
+            type=semver,pattern={{version}},value=v${{ needs.prepare.outputs.version }}
+            type=semver,pattern={{major}}.{{minor}},value=v${{ needs.prepare.outputs.version }}
+            type=raw,value=latest,enable=${{ needs.prepare.outputs.is_release == 'true' }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: apps/server/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: ${{ needs.prepare.outputs.is_release == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          # No type=gha cache: the cache of a public repo can be restored by fork PR runs and would hold source layers.
+          # No provenance/SBOM attestations: they would publish build details of the private source.
+          provenance: false
+          sbom: false
+
+  # ---------------------------------------------------------------- desktop
+  desktop:
+    needs: [prepare, draft]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, args: '', name: linux }
+          - { os: windows-latest, args: '', name: windows }
+          - { os: macos-latest, args: '--target aarch64-apple-darwin', name: macos-arm64 }
+          - { os: macos-15-intel, args: '--target x86_64-apple-darwin', name: macos-x64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.prepare.outputs.sha }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: pnpm }
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ startsWith(matrix.os, 'macos') && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+      - uses: swatinem/rust-cache@v2   # dependencies only (workspace crates are cleaned from the cache)
+        with:
+          workspaces: apps/desktop/src-tauri
+      - if: startsWith(matrix.os, 'ubuntu')
+        run: |
+          sudo apt-get -qq update
+          sudo apt-get -qq install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev patchelf rpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @jorcord/shared build --if-present
+      - name: Windows code signing setup
+        if: matrix.name == 'windows'
+        shell: bash
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          TRUSTED_SIGNING_ENDPOINT: ${{ secrets.TRUSTED_SIGNING_ENDPOINT }}
+          TRUSTED_SIGNING_ACCOUNT: ${{ secrets.TRUSTED_SIGNING_ACCOUNT }}
+          TRUSTED_SIGNING_PROFILE: ${{ secrets.TRUSTED_SIGNING_PROFILE }}
+        run: bash .github/scripts/windows-sign-setup.sh
+      - name: Build bundles
+        shell: bash
+        working-directory: apps/desktop
+        env:
+          # Optional secrets: unsigned bundles are produced when they are empty.
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          NO_STRIP: 'true'
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+        run: |
+          ARGS="${{ matrix.args }}"
+          # Without an updater signing key, skip updater artifacts (they need one).
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then ARGS="$ARGS --config src-tauri/tauri.noupdater.conf.json"; fi
+          # Drop empty Apple vars so Tauri does not try to import an empty certificate.
+          for v in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+            eval "[ -n \"\$$v\" ] || unset $v"
+          done
+          ARGS="$ARGS ${WIN_SIGN_ARGS:-}"
+          pnpm exec tauri build $ARGS
+      - name: Verify signatures (only when signing is configured)
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+        run: |
+          if [ "${{ matrix.name }}" = windows ] && [ "${WIN_SIGNED:-}" = 1 ]; then bash .github/scripts/verify-signatures.sh windows apps/desktop/src-tauri/target
+          elif [ "${{ startsWith(matrix.os, 'macos') }}" = true ] && [ -n "$APPLE_CERTIFICATE" ]; then bash .github/scripts/verify-signatures.sh macos apps/desktop/src-tauri/target
+          else echo "Signing not configured for ${{ matrix.name }}: skipped"; fi
+      - name: Collect installers
+        shell: bash
+        run: |
+          mkdir -p out
+          # .sig files + the macOS .app.tar.gz are the Tauri updater artifacts (only produced when the signing key is set);
+          # both macOS jobs emit the same Jorcord.app.tar.gz name, so tag it with the architecture.
+          find apps/desktop/src-tauri/target -path '*/release/bundle/*' -type f \
+            \( -name '*.msi' -o -name '*-setup.exe' -o -name '*.dmg' -o -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' -o -name '*.sig' -o -name '*.app.tar.gz' \) |
+          while read -r f; do
+            b=$(basename "$f")
+            case "$b" in Jorcord.app.tar.gz*) b="Jorcord_${{ needs.prepare.outputs.version }}_${{ matrix.name }}${b#Jorcord}" ;; esac
+            cp -v "$f" "out/$b"
+          done
+          ls -la out
+      - name: Upload to release
+        shell: bash
+        run: .github/scripts/upload-assets.sh ${{ needs.draft.outputs.release_id }} out/*
+
+  # ---------------------------------------------------------------- android
+  android:
+    needs: [prepare, draft]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.prepare.outputs.sha }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: pnpm }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 21 }
+      - name: Android SDK (preinstalled on the runner; accept licenses, add platform 36)
+        run: |
+          export ANDROID_HOME=${ANDROID_HOME:-/usr/local/lib/android/sdk}
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          SM=$(ls "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -1)
+          yes | "$SM" --licenses > /dev/null || true
+          "$SM" "platforms;android-36" "build-tools;36.0.0" > /dev/null
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-disabled: true   # a Gradle cache would hold compiled outputs of the private source and is readable from fork PR runs
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @jorcord/shared build --if-present
+      - run: pnpm --filter @jorcord/web build
+      - name: Signing material
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KS_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          GOOGLE_SERVICES_B64: ${{ secrets.GOOGLE_SERVICES_JSON_B64 }}
+        run: |
+          set -e
+          for m in "$KEYSTORE_B64" "$KS_PASS" "$KEY_PASS" "$GOOGLE_SERVICES_B64"; do [ -z "$m" ] || echo "::add-mask::$m"; done
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "ANDROID_KEYSTORE_PASSWORD=$KS_PASS" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_ALIAS=$KS_ALIAS" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_PASSWORD=${KEY_PASS:-$KS_PASS}" >> "$GITHUB_ENV"
+            echo "SIGNING=your configured release keystore" >> "$GITHUB_ENV"
+          else
+            P=$(openssl rand -hex 16); echo "::add-mask::$P"
+            keytool -genkeypair -keystore "$RUNNER_TEMP/release.jks" -storetype PKCS12 -alias jorcord -keyalg RSA -keysize 2048 \
+              -validity 10000 -storepass "$P" -keypass "$P" -dname "CN=Jorcord CI (ephemeral), O=Jorcord"
+            echo "ANDROID_KEYSTORE_PASSWORD=$P" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_ALIAS=jorcord" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_PASSWORD=$P" >> "$GITHUB_ENV"
+            echo "SIGNING=an ephemeral CI keystore (no ANDROID_KEYSTORE_B64 secret set)" >> "$GITHUB_ENV"
+          fi
+          echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+          if [ -n "$GOOGLE_SERVICES_B64" ]; then echo "$GOOGLE_SERVICES_B64" | base64 -d > apps/mobile/android/app/google-services.json; fi
+      - run: pnpm --filter @jorcord/mobile exec cap sync android
+      - name: Build APKs and AAB
+        working-directory: apps/mobile/android
+        env:
+          APP_VERSION: ${{ needs.prepare.outputs.version }}
+          ANDROID_VERSION_CODE: ${{ github.run_number }}
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease bundleRelease --no-daemon --console=plain --quiet
+      - name: Collect and verify
+        run: |
+          set -e
+          V=${{ needs.prepare.outputs.version }}
+          B=apps/mobile/android/app/build/outputs
+          mkdir -p out
+          for f in $B/apk/release/app-*-release.apk; do
+            abi=$(basename "$f" | sed -E 's/^app-(.*)-release\.apk$/\1/')
+            cp "$f" "out/Jorcord-$V-android-$abi.apk"
+          done
+          cp $B/bundle/release/app-release.aab "out/Jorcord-$V-android.aab"
+          APKSIGNER=$(ls $ANDROID_HOME/build-tools/*/apksigner | tail -1)
+          "$APKSIGNER" verify --print-certs "out/Jorcord-$V-android-universal.apk" | head -3
+          echo "$SIGNING" > out/.signing; ls -la out
+      - run: .github/scripts/upload-assets.sh ${{ needs.draft.outputs.release_id }} out/*.apk out/*.aab
+
+  # ---------------------------------------------------------------- ios
+  ios:
+    # Signed .ipa (and optional TestFlight upload) when the IOS_* secrets exist; otherwise an unsigned archive packaged as an .ipa for sideloaders.
+    needs: [prepare, draft]
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.prepare.outputs.sha }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: pnpm }
+      - name: Select newest Xcode
+        run: |
+          X=$(ls -d /Applications/Xcode_*.app | sort -V | tail -1); echo "Using $X"
+          sudo xcode-select -s "$X"; xcodebuild -version
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @jorcord/shared build --if-present
+      - run: pnpm --filter @jorcord/web build
+      - run: pnpm --filter @jorcord/mobile exec cap sync ios
+      - name: Build .ipa (signed when the iOS secrets are set, otherwise unsigned)
+        env:
+          APP_VERSION: ${{ needs.prepare.outputs.version }}
+          BUILD_NUMBER: ${{ github.run_number }}
+          IOS_CERTIFICATE_P12_B64: ${{ secrets.IOS_CERTIFICATE_P12_B64 }}
+          IOS_CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+          IOS_PROVISIONING_PROFILE_B64: ${{ secrets.IOS_PROVISIONING_PROFILE_B64 }}
+          IOS_EXTRA_PROFILES_B64: ${{ secrets.IOS_EXTRA_PROFILES_B64 }}
+          IOS_EXPORT_METHOD: ${{ vars.IOS_EXPORT_METHOD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          APP_STORE_CONNECT_KEY_B64: ${{ secrets.APP_STORE_CONNECT_KEY_B64 }}
+        run: bash .github/scripts/ios-build.sh
+      - run: .github/scripts/upload-assets.sh ${{ needs.draft.outputs.release_id }} out/*
+
+  # ---------------------------------------------------------------- publish (single, non-draft release)
+  release:
+    needs: [prepare, draft, web, server-bundle, docker, desktop, android, ios]
+    if: always() && needs.draft.result == 'success' && needs.web.result == 'success' && needs.server-bundle.result == 'success' && needs.desktop.result == 'success' && needs.android.result == 'success' && needs.docker.result == 'success'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.prepare.outputs.sha }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          persist-credentials: false
+          sparse-checkout: .github
+      - name: Checksums, notes, publish
+        env:
+          IOS_RESULT: ${{ needs.ios.result }}
+          ID: ${{ needs.draft.outputs.release_id }}
+          IS_RELEASE: ${{ needs.prepare.outputs.is_release }}
+        run: |
+          set -e
+          mkdir dl && cd dl
+          gh api "repos/$RELEASES_REPO/releases/$ID/assets?per_page=100" --jq '.[] | "\(.id) \(.name)"' > ../list.txt
+          while read -r aid name; do gh api -H "Accept: application/octet-stream" "repos/$RELEASES_REPO/releases/assets/$aid" > "$name"; done < ../list.txt
+          sha256sum * > ../SHA256SUMS.txt; cat ../SHA256SUMS.txt; cd ..
+          # Tauri updater manifest (the Jorcord server fetches it from the release and serves it at /updates/latest.json with rewritten urls); skipped when no signed bundles exist
+          bash .github/scripts/make-updater-manifest.sh "${{ needs.prepare.outputs.version }}" dl > latest.json
+          if [ -s latest.json ]; then cat latest.json; .github/scripts/upload-assets.sh "$ID" latest.json; else echo "No signed updater bundles: latest.json not published (set TAURI_SIGNING_PRIVATE_KEY)"; fi
+          gh api --method POST -H "Content-Type: application/octet-stream" "https://uploads.github.com/repos/$RELEASES_REPO/releases/$ID/assets?name=SHA256SUMS.txt" --input SHA256SUMS.txt > /dev/null
+          BODY=$(gh api "repos/$RELEASES_REPO/releases/$ID" --jq .body)
+          {
+            printf '%s\n\n' "$BODY"
+            echo "Android APKs/AAB are signed with the release keystore from the \`ANDROID_KEYSTORE_B64\` secrets when configured, otherwise with an ephemeral CI keystore (then upgrading from an earlier release needs an uninstall first)."
+            [ "$IOS_RESULT" = success ] || { echo; echo "**The iOS .ipa could not be built for this release** (CI job failed); build it yourself from the source."; }
+          } > body.md
+          if [ "$IS_RELEASE" = true ]; then
+            gh api --method PATCH "repos/$RELEASES_REPO/releases/$ID" -F body=@body.md -F draft=false -F make_latest=true --jq .html_url
+          else
+            echo "Dry run OK, assets:"; cat list.txt
+            gh api --method DELETE "repos/$RELEASES_REPO/releases/$ID"
+          fi
