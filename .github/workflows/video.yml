@@ -1,0 +1,56 @@
+name: Build tour video
+# Rebuilds the website's product tour video from the PRIVATE source repo (scripts/video/build.sh) and uploads it as a workflow artifact.
+# The source is checked out at runtime with the read-only SOURCE_TOKEN secret and never persisted. The video itself is public on the website.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Source branch, tag or sha to build the video from'
+        required: false
+        default: main
+        type: string
+permissions:
+  contents: read
+env:
+  SOURCE_REPO: ${{ vars.SOURCE_REPO || 'HishamAbulfeilat/Jorcord' }}
+defaults:
+  run:
+    shell: bash
+jobs:
+  video:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: pnpm }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - name: Tools
+        run: |
+          set -e
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg > /dev/null
+          python -m pip install -q piper-tts numpy
+          pnpm install --frozen-lockfile
+          npm install -g playwright@1.56.1 > /dev/null
+          npx -y playwright@1.56.1 install --with-deps chromium > /dev/null
+          mkdir -p infra/livekit/bin
+          curl -fsSL https://github.com/livekit/livekit/releases/download/v1.11.0/livekit_1.11.0_linux_amd64.tar.gz | tar xz -C infra/livekit/bin livekit-server
+      - name: Build video
+        run: |
+          set -e
+          export NODE_PATH="$(npm root -g)"
+          mkdir -p "$RUNNER_TEMP/out"
+          scripts/video/build.sh "$RUNNER_TEMP/video-work" "$RUNNER_TEMP/out"
+          ls -la "$RUNNER_TEMP/out"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tour-video
+          path: ${{ runner.temp }}/out
+          retention-days: 7
