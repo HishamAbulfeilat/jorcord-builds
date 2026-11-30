@@ -2,6 +2,8 @@ name: Build tour video
 # Rebuilds the website's product tour video from the PRIVATE source repo (scripts/video/build.sh) and uploads it as a workflow artifact.
 # The source is checked out at runtime with the read-only SOURCE_TOKEN secret and never persisted. The video itself is public on the website.
 on:
+  push:
+    branches: [video]
   workflow_dispatch:
     inputs:
       ref:
@@ -24,7 +26,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: ${{ env.SOURCE_REPO }}
-          ref: ${{ inputs.ref }}
+          ref: ${{ inputs.ref || 'main' }}
           token: ${{ secrets.SOURCE_TOKEN }}
           persist-credentials: false
       - uses: pnpm/action-setup@v4
