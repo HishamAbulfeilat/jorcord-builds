@@ -1,10 +1,10 @@
-# Jorcord builds
+# Jorvo builds
 
-This repository only hosts the **built binaries** of [Jorcord](https://jorcord.duckdns.org) and the **GitHub Actions workflow** that produces them.
+This repository only hosts the **built binaries** of [Jorvo](https://jorcord.duckdns.org) and the **GitHub Actions workflow** that produces them.
 It contains no source code: the workflow checks the (private) source out at build time, builds every platform and attaches the results to a
 [release](../../releases) here.
 
-**To download Jorcord, use https://jorcord.duckdns.org/download** (it picks the right file for your device). The same files are listed on this
+**To download Jorvo, use https://jorcord.duckdns.org/download** (it picks the right file for your device). The same files are listed on this
 repo's Releases page, together with `SHA256SUMS.txt`:
 
 ```
