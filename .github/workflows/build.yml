@@ -1,5 +1,5 @@
 name: Build release
-# Builds Jorvo in this PUBLIC repo (unlimited free Actions minutes) from the PRIVATE source repo and publishes the installers here.
+# Builds Jovo in this PUBLIC repo (unlimited free Actions minutes) from the PRIVATE source repo and publishes the installers here.
 # This repo holds NO source code: every job checks the source out at runtime with the read-only SOURCE_TOKEN secret and never persists it.
 # Run it: Actions > Build release > Run workflow > version (e.g. 1.7.1). Setup: docs/PUBLIC_BUILDS_SETUP.md in the source repo (and README.md here).
 # Logs of a public repo are public: no step prints source files or secrets (compiler errors may still quote code lines, see README.md).
@@ -112,7 +112,7 @@ jobs:
           V=${{ needs.prepare.outputs.version }}
           if [ "${{ needs.prepare.outputs.is_release }}" = true ]; then TAG="v$V"; else TAG="dryrun-${{ github.run_id }}"; fi
           cat > notes.md <<NOTES
-          Jorvo v$V - app downloads.
+          Jovo v$V - app downloads.
           
           | Platform | File |
           |---|---|
@@ -140,7 +140,7 @@ jobs:
             echo "Reusing existing release $ID for $TAG"
           else
             ID=$(gh api --method POST "repos/$RELEASES_REPO/releases" \
-              -f tag_name="$TAG" -f target_commitish="$TARGET" -f name="Jorvo v$V" -F draft=true -F prerelease=false \
+              -f tag_name="$TAG" -f target_commitish="$TARGET" -f name="Jovo v$V" -F draft=true -F prerelease=false \
               -F generate_release_notes=false -f body="$(cat notes.md)" --jq .id)
           fi
           echo "release_id=$ID" >> "$GITHUB_OUTPUT"; echo "tag=$TAG" >> "$GITHUB_OUTPUT"
@@ -235,12 +235,12 @@ jobs:
         run: |
           mkdir -p out
           # .sig files + the macOS .app.tar.gz are the Tauri updater artifacts (only produced when the signing key is set);
-          # both macOS jobs emit the same Jorvo.app.tar.gz name, so tag it with the architecture.
+          # both macOS jobs emit the same Jovo.app.tar.gz name, so tag it with the architecture.
           find apps/desktop/src-tauri/target -path '*/release/bundle/*' -type f \
             \( -name '*.msi' -o -name '*-setup.exe' -o -name '*.dmg' -o -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' -o -name '*.sig' -o -name '*.app.tar.gz' \) |
           while read -r f; do
             b=$(basename "$f")
-            case "$b" in Jorvo.app.tar.gz*) b="Jorvo_${{ needs.prepare.outputs.version }}_${{ matrix.name }}${b#Jorvo}" ;; esac
+            case "$b" in Jovo.app.tar.gz*) b="Jovo_${{ needs.prepare.outputs.version }}_${{ matrix.name }}${b#Jovo}" ;; esac
             cp -v "$f" "out/$b"
           done
           ls -la out
@@ -297,7 +297,7 @@ jobs:
           else
             P=$(openssl rand -hex 16); echo "::add-mask::$P"
             keytool -genkeypair -keystore "$RUNNER_TEMP/release.jks" -storetype PKCS12 -alias jorcord -keyalg RSA -keysize 2048 \
-              -validity 10000 -storepass "$P" -keypass "$P" -dname "CN=Jorvo CI (ephemeral), O=Jorvo"
+              -validity 10000 -storepass "$P" -keypass "$P" -dname "CN=Jovo CI (ephemeral), O=Jovo"
             echo "ANDROID_KEYSTORE_PASSWORD=$P" >> "$GITHUB_ENV"
             echo "ANDROID_KEY_ALIAS=jorcord" >> "$GITHUB_ENV"
             echo "ANDROID_KEY_PASSWORD=$P" >> "$GITHUB_ENV"
@@ -322,11 +322,11 @@ jobs:
           mkdir -p out
           for f in $B/apk/release/app-*-release.apk; do
             abi=$(basename "$f" | sed -E 's/^app-(.*)-release\.apk$/\1/')
-            cp "$f" "out/Jorvo-$V-android-$abi.apk"
+            cp "$f" "out/Jovo-$V-android-$abi.apk"
           done
-          cp $B/bundle/release/app-release.aab "out/Jorvo-$V-android.aab"
+          cp $B/bundle/release/app-release.aab "out/Jovo-$V-android.aab"
           APKSIGNER=$(ls $ANDROID_HOME/build-tools/*/apksigner | tail -1)
-          "$APKSIGNER" verify --print-certs "out/Jorvo-$V-android-universal.apk" | head -3
+          "$APKSIGNER" verify --print-certs "out/Jovo-$V-android-universal.apk" | head -3
           echo "$SIGNING" > out/.signing; ls -la out
       - run: .github/scripts/upload-assets.sh ${{ needs.draft.outputs.release_id }} out/*.apk out/*.aab
 
@@ -394,7 +394,7 @@ jobs:
           gh api "repos/$RELEASES_REPO/releases/$ID/assets?per_page=100" --jq '.[] | "\(.id) \(.name)"' > ../list.txt
           while read -r aid name; do gh api -H "Accept: application/octet-stream" "repos/$RELEASES_REPO/releases/assets/$aid" > "$name"; done < ../list.txt
           sha256sum * > ../SHA256SUMS.txt; cat ../SHA256SUMS.txt; cd ..
-          # Tauri updater manifest (the Jorvo server fetches it from the release and serves it at /updates/latest.json with rewritten urls); skipped when no signed bundles exist
+          # Tauri updater manifest (the Jovo server fetches it from the release and serves it at /updates/latest.json with rewritten urls); skipped when no signed bundles exist
           bash .github/scripts/make-updater-manifest.sh "${{ needs.prepare.outputs.version }}" dl > latest.json
           if [ -s latest.json ]; then cat latest.json; .github/scripts/upload-assets.sh "$ID" latest.json; else echo "No signed updater bundles: latest.json not published (set TAURI_SIGNING_PRIVATE_KEY)"; fi
           gh api --method POST -H "Content-Type: application/octet-stream" "https://uploads.github.com/repos/$RELEASES_REPO/releases/$ID/assets?name=SHA256SUMS.txt" --input SHA256SUMS.txt > /dev/null
