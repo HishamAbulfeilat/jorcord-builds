@@ -229,6 +229,16 @@ jobs:
         run: |
           if [ "${{ matrix.name }}" = windows ] && [ "${WIN_SIGNED:-}" = 1 ]; then bash .github/scripts/verify-signatures.sh windows apps/desktop/src-tauri/target
           elif [ "${{ startsWith(matrix.os, 'macos') }}" = true ] && [ -n "$APPLE_CERTIFICATE" ]; then bash .github/scripts/verify-signatures.sh macos apps/desktop/src-tauri/target
+          elif [ "${{ startsWith(matrix.os, 'macos') }}" = true ]; then
+            # No Apple certificate: the app must still carry a valid ad-hoc signature,
+            # or macOS calls the download "damaged" instead of offering "Open Anyway".
+            found=0
+            for app in apps/desktop/src-tauri/target/*/release/bundle/macos/*.app; do
+              [ -d "$app" ] || continue; found=1
+              codesign --verify --deep --strict --verbose=2 "$app"
+              codesign -dv "$app" 2>&1 | grep -E "Signature=adhoc|Authority=" 
+            done
+            [ "$found" = 1 ] || { echo "no .app bundle found"; exit 1; }
           else echo "Signing not configured for ${{ matrix.name }}: skipped"; fi
       - name: Collect installers
         shell: bash
