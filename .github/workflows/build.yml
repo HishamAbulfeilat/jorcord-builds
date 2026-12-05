@@ -252,7 +252,7 @@ jobs:
           # .sig files + the macOS .app.tar.gz are the Tauri updater artifacts (only produced when the signing key is set);
           # both macOS jobs emit the same Jovo.app.tar.gz name, so tag it with the architecture.
           find apps/desktop/src-tauri/target -path '*/release/bundle/*' -type f \
-            \( -name '*.msi' -o -name '*-setup.exe' -o -name '*.dmg' -o -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' -o -name '*.sig' -o -name '*.app.tar.gz' \) |
+            \( -name '*.msi' -o -name '*-setup.exe' -o -name '*.dmg' -o -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' -o -name '*.sig' -o -name '*.app.tar.gz' \) ! -name 'linuxdeploy*' |
           while read -r f; do
             b=$(basename "$f")
             case "$b" in Jovo.app.tar.gz*) b="Jovo_${{ needs.prepare.outputs.version }}_${{ matrix.name }}${b#Jovo}" ;; esac
