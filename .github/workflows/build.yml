@@ -103,7 +103,9 @@ jobs:
           ref: ${{ needs.prepare.outputs.sha }}
           token: ${{ secrets.SOURCE_TOKEN }}
           persist-credentials: false
-          sparse-checkout: .github
+          sparse-checkout: |
+            .github
+            docs/CHANGELOG.md
       - id: d
         run: |
           set -e
@@ -111,7 +113,10 @@ jobs:
           for old in $(gh api "repos/$RELEASES_REPO/releases?per_page=100" --jq '.[] | select(.draft and (.tag_name|startswith("dryrun-"))) | .id'); do gh api -X DELETE "repos/$RELEASES_REPO/releases/$old"; done
           V=${{ needs.prepare.outputs.version }}
           if [ "${{ needs.prepare.outputs.is_release }}" = true ]; then TAG="v$V"; else TAG="dryrun-${{ github.run_id }}"; fi
-          cat > notes.md <<NOTES
+          # Release notes: the version's section of docs/CHANGELOG.md (when there is one), then the download table.
+          bash .github/scripts/release-notes.sh "$V" docs/CHANGELOG.md > notes.md 2>/dev/null || : > notes.md
+          if [ -s notes.md ]; then echo >> notes.md; fi
+          cat >> notes.md <<NOTES
           Jovo v$V - app downloads.
           
           | Platform | File |
